@@ -18,10 +18,12 @@ jobs:
       # المشروع الخاص لحفظ البيانات (غيّره إذا كان اسمه مختلفا)
       DATA_REPO: marayam12/renexa-data
       DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+      # إذا وُجد الـ secret باسم RCLONE_CONFIG نستخدم Google Drive للحفظ، وإلا نستخدم GitHub
+      USE_DRIVE: ${{ secrets.RCLONE_CONFIG != '' && '1' || '0' }}
       # برامج تُثبَّت تلقائيا كل جلسة (أسماء حزم Chocolatey) مفصولة بفاصلة
       APPS: "googlechrome,7zip,vlc,winrar,temurin21,minecraft-launcher,vscode"
       # مجلدات إضافية تُحفظ (داخل C:\Users\RDP). Apps = مجلد لبرامجك المحمولة
-      APP_DATA_FOLDERS: 'Apps,AppData\Roaming,AppData\Local\Programs,AppData\Local\Microsoft\Edge\User Data,.vscode'
+      APP_DATA_FOLDERS: 'Apps,AppData\Roaming,AppData\Local\Programs,AppData\Local\Microsoft\Edge\User Data,.vscode,AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned,AppData\Roaming\Microsoft\Windows\Start Menu\Programs,AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState'
 
     steps:
       - name: Configure Core RDP Settings
@@ -68,6 +70,7 @@ jobs:
           if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
               New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
           }
+          Set-LocalUser -Name "RDP" -FullName "Renexa"
           Add-LocalGroupMember -Group "Administrators" -Member "RDP"
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
 
@@ -203,6 +206,18 @@ jobs:
           Start-Process $f -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS' -Wait
           Write-Host "SKlauncher installer finished"
 
+      - name: Install rclone (Google Drive)
+        if: env.USE_DRIVE == '1'
+        continue-on-error: true
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG }}
+        run: |
+          choco install rclone -y --no-progress
+          $d = "$env:APPDATA\rclone"
+          New-Item -ItemType Directory $d -Force | Out-Null
+          [IO.File]::WriteAllText("$d\rclone.conf", $env:RCLONE_CONF, (New-Object Text.UTF8Encoding($false)))
+          rclone about gdrive: 2>&1 | Write-Host
+
       - name: Prepare backup script
         run: |
           @'
@@ -220,7 +235,7 @@ jobs:
               if (Test-Path "$src\$f") {
                   robocopy "$src\$f" "$stage\$f" /E /R:0 /W:0 /NFL /NDL /NJH /NJS /NP `
                     /XD Cache "Code Cache" GPUCache Crashpad "Service Worker" "Component_CRX_Cache" CachedData DawnCache GrShaderCache ShaderCache Temp Microsoft "$src\AppData\Roaming\.minecraft\assets" "$src\AppData\Roaming\.minecraft\libraries" "$src\AppData\Roaming\.minecraft\runtime" `
-                    /XF opengl32.dll libgallium_wgl.dll libglapi.dll | Out-Null
+                    /XF opengl32.dll libgallium_wgl.dll libglapi.dll desktop.ini | Out-Null
                   $sz = (Get-ChildItem "$stage\$f" -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
                   Write-Host ("  {0}: {1} MB" -f $f, [math]::Round($sz / 1MB, 1))
               }
@@ -229,7 +244,7 @@ jobs:
           if (-not (Get-ChildItem $stage -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1)) { Write-Host "Nothing to back up - skipped"; exit 0 }
 
           # إذا تجاوز الحجم الحد: نتخطى "الوحدات" الأثقل كاملة (تطبيق / مجلد / ملف) ونحفظ الباقي الخفيف
-          $limitMB = 2000
+          $limitMB = $(if ($env:USE_DRIVE -eq '1') { 10000 } else { 2000 })
           $expand = @('.minecraft', 'extensions')   # هذه المجلدات تُقسَّم لوحدات أصغر (عوالم، إضافات...)
           function Get-Units($path) {
               foreach ($c in Get-ChildItem $path -Force -ErrorAction SilentlyContinue) {
@@ -250,12 +265,32 @@ jobs:
               $total -= $u.Size / 1MB
           }
 
+          # دبابيس شريط المهام مخزنة في الريجستري، نصدّرها مع النسخة
+          try {
+              $sid = (Get-LocalUser -Name RDP).SID.Value
+              if (Test-Path "Registry::HKEY_USERS\$sid") {
+                  reg export "HKU\$sid\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband" "$stage\taskband.reg" /y | Out-Null
+              }
+          } catch { Write-Host "Taskbar export skipped: $($_.Exception.Message)" }
+          $global:LASTEXITCODE = 0
+
           tar -a -c -f $zip -C $stage .
           $global:LASTEXITCODE = 0
           if (-not (Test-Path $zip)) { Write-Host "No zip created"; exit 0 }
 
           $mb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
-          if ($mb -gt 2040) { Write-Host "Backup is $mb MB (GitHub limit 2048 MB) - skipped"; exit 0 }
+          $maxMB = $(if ($env:USE_DRIVE -eq '1') { 12000 } else { 2040 })
+          if ($mb -gt $maxMB) { Write-Host "Backup is $mb MB (limit $maxMB MB) - skipped"; exit 0 }
+
+          if ($env:USE_DRIVE -eq '1') {
+              # نرفع نسخة جديدة أولا، وبعدها نستبدل القديمة (حتى لا نخسر القديمة لو فشل الرفع)
+              rclone copyto $zip "gdrive:renexa-backup/backup_new.zip" --drive-chunk-size 128M --retries 3 --low-level-retries 10
+              if ($LASTEXITCODE -ne 0) { Write-Host "Drive upload FAILED - old backup kept"; exit 0 }
+              rclone deletefile "gdrive:renexa-backup/backup.zip" --drive-use-trash=false 2>$null
+              rclone moveto "gdrive:renexa-backup/backup_new.zip" "gdrive:renexa-backup/backup.zip"
+              Write-Host "Backup uploaded ($mb MB) to Google Drive"
+              exit 0
+          }
 
           $env:GH_TOKEN = $env:DATA_TOKEN
           gh release view data --repo $env:DATA_REPO *> $null
@@ -335,21 +370,61 @@ jobs:
                       # استعادة البيانات المحفوظة من المشروع الخاص
                       $r = "$env:RUNNER_TEMP\restore"
                       New-Item -ItemType Directory $r -Force | Out-Null
-                      $env:GH_TOKEN = $env:DATA_TOKEN
-                      gh release view data --repo $env:DATA_REPO *> $null
-                      if ($LASTEXITCODE -ne 0) {
-                          Write-Host "No previous backup found (first run)"
-                          "ok" | Set-Content "$env:RUNNER_TEMP\restore_ok"
-                      } else {
-                          gh release download data --repo $env:DATA_REPO --pattern backup.zip --dir $r --clobber 2>$null
-                          if (Test-Path "$r\backup.zip") {
-                              tar -xf "$r\backup.zip" -C $rdpProfile
-                              Write-Host "Data restored from private repo"
-                              "ok" | Set-Content "$env:RUNNER_TEMP\restore_ok"
+                      $restored = $false
+                      if ($env:USE_DRIVE -eq '1') {
+                          $list = rclone lsf "gdrive:renexa-backup" 2>$null
+                          $rc = $LASTEXITCODE
+                          if ($rc -eq 0 -and "$list" -match 'backup.zip') {
+                              rclone copyto "gdrive:renexa-backup/backup.zip" "$r\backup.zip" --retries 3
+                              if (Test-Path "$r\backup.zip") {
+                                  tar -xf "$r\backup.zip" -C $rdpProfile
+                                  Write-Host "Data restored from Google Drive"
+                                  "ok" | Set-Content "$env:RUNNER_TEMP\restore_ok"
+                              } else {
+                                  Write-Host "Restore FAILED (Drive) - backups disabled this session to protect old data"
+                              }
+                              $restored = $true
+                          } elseif ($rc -ne 0 -and $rc -ne 3) {
+                              Write-Host "Could not reach Google Drive - backups disabled this session"
+                              $restored = $true
                           } else {
-                              Write-Host "Restore FAILED - backups disabled this session to protect old data"
+                              Write-Host "No backup on Drive yet - trying old GitHub backup (migration)"
                           }
                       }
+                      if (-not $restored) {
+                          $env:GH_TOKEN = $env:DATA_TOKEN
+                          gh release view data --repo $env:DATA_REPO *> $null
+                          if ($LASTEXITCODE -ne 0) {
+                              Write-Host "No previous backup found (first run)"
+                              "ok" | Set-Content "$env:RUNNER_TEMP\restore_ok"
+                          } else {
+                              gh release download data --repo $env:DATA_REPO --pattern backup.zip --dir $r --clobber 2>$null
+                              if (Test-Path "$r\backup.zip") {
+                                  tar -xf "$r\backup.zip" -C $rdpProfile
+                                  Write-Host "Data restored from private repo"
+                                  "ok" | Set-Content "$env:RUNNER_TEMP\restore_ok"
+                              } else {
+                                  Write-Host "Restore FAILED - backups disabled this session to protect old data"
+                              }
+                          }
+                      }
+
+                      # استعادة دبابيس شريط المهام (الريجستري) وقائمة ابدأ، ثم إعادة تشغيل Explorer ليظهروا
+                      try {
+                          $tb = "$rdpProfile\taskband.reg"
+                          $sid = (Get-LocalUser -Name RDP).SID.Value
+                          if ((Test-Path $tb) -and (Test-Path "Registry::HKEY_USERS\$sid")) {
+                              $txt = [IO.File]::ReadAllText($tb)
+                              $txt = $txt -replace 'HKEY_USERS\\S-1-5-21-[0-9-]+', "HKEY_USERS\$sid"
+                              $fixed = "$env:RUNNER_TEMP\taskband_fixed.reg"
+                              [IO.File]::WriteAllText($fixed, $txt, [Text.Encoding]::Unicode)
+                              reg import $fixed 2>&1 | Out-Null
+                              Remove-Item $tb -Force -ErrorAction SilentlyContinue
+                              Get-Process explorer, StartMenuExperienceHost -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                              Write-Host "Taskbar and Start pins restored"
+                          }
+                      } catch { Write-Host "Pins restore skipped: $($_.Exception.Message)" }
+                      $global:LASTEXITCODE = 0
 
                       # مجلد Apps يُخزَّن فعليا على D: (اختصار junction) حتى لا يمتلئ C:
                       New-Item -ItemType Directory "D:\Apps" -Force | Out-Null
@@ -424,6 +499,12 @@ jobs:
           Get-Process msedge, chrome, firefox -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 5
           if (Test-Path "$env:RUNNER_TEMP\backup.ps1") { & "$env:RUNNER_TEMP\backup.ps1" }
+
+      - name: Tailscale logout (يحرّر الاسم للجلسة القادمة)
+        if: always() && steps.keep.conclusion != 'skipped'
+        continue-on-error: true
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" logout 2>&1 | Write-Host
 
       - name: Restart workflow (new session)
         if: ${{ !cancelled() && steps.keep.conclusion != 'skipped' }}
