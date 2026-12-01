@@ -22,7 +22,7 @@ jobs:
       USE_DRIVE: ${{ secrets.RCLONE_CONFIG != '' && '1' || '0' }}
       # برامج تُثبَّت تلقائيا كل جلسة (أسماء حزم Chocolatey) مفصولة بفاصلة
       APPS: "googlechrome,7zip,vlc,winrar,temurin21,minecraft-launcher,vscode"
-      # مجلدات إضافية تُحفظ (داخل C:\Users\RDP). Apps = مجلد لبرامجك المحمولة
+      # مجلدات إضافية تُحفظ (داخل C:\Users\Renexa). Apps = مجلد لبرامجك المحمولة
       APP_DATA_FOLDERS: 'Apps,AppData\Roaming,AppData\Local\Programs,AppData\Local\Microsoft\Edge\User Data,.vscode,AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned,AppData\Roaming\Microsoft\Windows\Start Menu\Programs,AppData\Roaming\Microsoft\Windows\Themes,AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState'
 
     steps:
@@ -67,14 +67,14 @@ jobs:
               Write-Error "Password too weak: use 8+ characters with upper-case, lower-case and a digit or symbol"; exit 1
           }
           $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
-              New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          if (-not (Get-LocalUser -Name "Renexa" -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name "Renexa" -Password $securePass -AccountNeverExpires
           }
-          Set-LocalUser -Name "RDP" -FullName "Renexa"
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+          Set-LocalUser -Name "Renexa" -FullName "Renexa"
+          Add-LocalGroupMember -Group "Administrators" -Member "Renexa"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "Renexa"
 
-          if (-not (Get-LocalUser -Name "RDP")) {
+          if (-not (Get-LocalUser -Name "Renexa")) {
               Write-Error "User creation failed"
               exit 1
           }
@@ -167,9 +167,19 @@ jobs:
       - name: Install SKlauncher
         continue-on-error: true
         timeout-minutes: 15
+        env:
+          SK_URL: ${{ secrets.SK_URL }}
         run: |
           $f = "$env:TEMP\SKlauncher-setup.exe"
           $ok = $false
+
+          # 0) رابط مباشر تحدده أنت (Secret باسم SK_URL) إن وُجد
+          if ($env:SK_URL) {
+              try {
+                  Invoke-WebRequest $env:SK_URL -OutFile $f -UseBasicParsing -ErrorAction Stop
+                  if ((Get-Item $f).Length -gt 1MB) { $ok = $true; Write-Host "Installer from SK_URL" }
+              } catch { Write-Host "SK_URL failed: $($_.Exception.Message)" }
+          }
 
           # 1) من GitHub Releases (إن وُجد)
           Remove-Item "$env:TEMP\sk" -Recurse -Force -ErrorAction SilentlyContinue
@@ -232,7 +242,41 @@ jobs:
               } else { Write-Host "Chrome not found for headless download" }
           }
 
-          if (-not $ok) { Write-Error "No installer found - send me the full download link"; exit 1 }
+          # 4) Playwright + Chrome الحقيقي (يتعامل مع الجافاسكربت والتحميل التلقائي)
+          if (-not $ok) {
+              try {
+                  $pw = "$env:TEMP\pw"; New-Item -ItemType Directory $pw -Force | Out-Null
+                  Push-Location $pw
+                  $env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1"
+                  if (-not (Test-Path package.json)) { npm init -y 2>&1 | Out-Null }
+                  npm install playwright --no-audit --no-fund 2>&1 | Select-Object -Last 3 | Write-Host
+                  @'
+          const { chromium } = require('playwright');
+          (async () => {
+            const out = process.argv[2], url = process.argv[3];
+            const b = await chromium.launch({ channel: 'chrome', headless: true });
+            const ctx = await b.newContext({ acceptDownloads: true });
+            const p = await ctx.newPage();
+            let done = false;
+            p.on('download', async d => { console.log('download: ' + d.suggestedFilename()); try { await d.saveAs(out); done = true; } catch (e) { console.log('save: ' + e.message); } });
+            p.on('response', r => { const ct = r.headers()['content-type'] || ''; if (/\.exe(\?|$)/i.test(r.url()) || /octet-stream|msdownload/.test(ct)) console.log('resp: ' + r.url()); });
+            try { await p.goto(url, { waitUntil: 'load', timeout: 60000 }); } catch (e) { console.log('goto: ' + e.message.split('\n')[0]); }
+            for (let i = 0; i < 20 && !done; i++) await p.waitForTimeout(1000);
+            if (!done) {
+              try { await p.getByText(/download|تحميل/i).first().click({ timeout: 5000 }); } catch (e) { console.log('click: ' + e.message.split('\n')[0]); }
+              for (let i = 0; i < 60 && !done; i++) await p.waitForTimeout(1000);
+            }
+            console.log('links: ' + (await p.$$eval('a', as => as.map(a => a.href).slice(0, 40))).join(' | '));
+            await b.close();
+          })().catch(e => { console.log('pw error: ' + e.message.split('\n')[0]); process.exit(0); });
+          '@ | Set-Content "$pw\dl.js" -Encoding UTF8
+                  node "$pw\dl.js" $f $bases[0] 2>&1 | Write-Host
+                  Pop-Location
+                  if ((Test-Path $f) -and (Get-Item $f).Length -gt 1MB) { $ok = $true; Write-Host "Installer via Playwright" }
+              } catch { Write-Host "Playwright step failed: $($_.Exception.Message)" }
+          }
+
+          if (-not $ok) { Write-Error "No installer found - set secret SK_URL with the direct link"; exit 1 }
           $proc = Start-Process $f -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS' -PassThru
           if (-not $proc.WaitForExit(300000)) { $proc.Kill(); Write-Host "Installer timed out (killed)" }
           Write-Host "SKlauncher installer finished"
@@ -271,7 +315,7 @@ jobs:
           if (-not (Test-Path "$env:RUNNER_TEMP\restore_ok")) { Write-Host "Restore not completed - backup skipped to protect old data"; exit 0 }
           $zip = "$env:RUNNER_TEMP\backup.zip"
           Remove-Item $zip -Force -ErrorAction SilentlyContinue
-          $src = "C:\Users\RDP"
+          $src = "C:\Users\Renexa"
           $stage = "$env:RUNNER_TEMP\stage"
           Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory $stage | Out-Null
@@ -319,7 +363,7 @@ jobs:
 
           # إعدادات الجهاز مخزنة في الريجستري (الوضع الليلي، الخلفية، دبابيس شريط المهام...)، نصدّرها مع النسخة
           try {
-              $sid = (Get-LocalUser -Name RDP).SID.Value
+              $sid = (Get-LocalUser -Name Renexa).SID.Value
               if (Test-Path "Registry::HKEY_USERS\$sid") {
                   $keys = @(
                       'Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband',
@@ -343,7 +387,7 @@ jobs:
           } catch { Write-Host "Settings export skipped: $($_.Exception.Message)" }
           # نحفظ نسخة من صورة الخلفية الحالية داخل Pictures (لأن ملف الخلفية الأصلي قد يكون في مكان غير محفوظ)
           try {
-              $sid2 = (Get-LocalUser -Name RDP).SID.Value
+              $sid2 = (Get-LocalUser -Name Renexa).SID.Value
               $wp = (Get-ItemProperty "Registry::HKEY_USERS\$sid2\Control Panel\Desktop" -ErrorAction Stop).Wallpaper
               if ($wp -and (Test-Path $wp)) {
                   $ext = [IO.Path]::GetExtension($wp); if (-not $ext) { $ext = '.jpg' }
@@ -365,11 +409,55 @@ jobs:
 
           if ($env:USE_DRIVE -eq '1') {
               # نرفع نسخة جديدة أولا، وبعدها نستبدل القديمة (حتى لا نخسر القديمة لو فشل الرفع)
-              rclone copyto $zip "gdrive:renexa-backup/backup_new.zip" --drive-chunk-size 128M --retries 3 --low-level-retries 10
-              if ($LASTEXITCODE -ne 0) { Write-Host "Drive upload FAILED - old backup kept"; exit 0 }
+              # اختبار صغير (1MB) لمعرفة هل المشكلة في الحجم أم في الاتصال نفسه
+              $t = "$env:RUNNER_TEMP\probe.bin"
+              [IO.File]::WriteAllBytes($t, (New-Object byte[] (1MB)))
+              rclone copyto $t "gdrive:renexa-backup/probe.bin" --retries 1 2>&1 | Select-Object -First 3 | ForEach-Object { Write-Host "probe: $($_.ToString().Substring(0, [Math]::Min(200, $_.ToString().Length)))" }
+              if ($LASTEXITCODE -eq 0) { Write-Host "Small test upload OK"; rclone deletefile "gdrive:renexa-backup/probe.bin" --drive-use-trash=false 2>$null } else { Write-Host "Small test upload FAILED (Google is blocking this connection)" }
+
+              # نقسم الملف إلى أجزاء 1GB ونرفع كل جزء مع إعادة المحاولة (فشل جزء لا يضيّع الباقي)
+              Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+              $partDir = "$env:RUNNER_TEMP\parts"
+              New-Item -ItemType Directory $partDir -Force | Out-Null
+              rclone purge "gdrive:renexa-backup/new" 2>$null
+              $global:LASTEXITCODE = 0
+              $partBytes = [int64]1000 * 1MB
+              $buf = New-Object byte[] (16MB)
+              $in = [IO.File]::OpenRead($zip)
+              $n = 0; $allOk = $true
+              while ($in.Position -lt $in.Length -and $allOk) {
+                  $n++
+                  $pn = "backup.zip.{0:D3}" -f $n
+                  $pf = Join-Path $partDir $pn
+                  $out = [IO.File]::Create($pf)
+                  $left = $partBytes
+                  while ($left -gt 0 -and $in.Position -lt $in.Length) {
+                      $read = $in.Read($buf, 0, [int][Math]::Min($buf.Length, $left))
+                      if ($read -le 0) { break }
+                      $out.Write($buf, 0, $read); $left -= $read
+                  }
+                  $out.Close()
+                  $ok = $false
+                  for ($try = 1; $try -le 5 -and -not $ok; $try++) {
+                      rclone copyto $pf "gdrive:renexa-backup/new/$pn" --drive-chunk-size 64M --tpslimit 3 --bwlimit 12M --retries 1 --low-level-retries 20 --retries-sleep 20s 2>&1 | ForEach-Object { $l = $_.ToString(); if ($l.Length -gt 200) { $l = $l.Substring(0, 200) }; Write-Host $l }
+                      if ($LASTEXITCODE -eq 0) { $ok = $true } else { Write-Host "Part $n attempt $try failed - waiting $($try * 60)s"; Start-Sleep -Seconds ($try * 60) }
+                  }
+                  Remove-Item $pf -Force -ErrorAction SilentlyContinue
+                  if ($ok) { Write-Host "Part $n uploaded" } else { $allOk = $false }
+              }
+              $in.Close()
+              if (-not $allOk) { rclone purge "gdrive:renexa-backup/new" 2>$null; Write-Host "Drive upload FAILED - old backup kept"; exit 0 }
+              "$n" | Set-Content "$env:RUNNER_TEMP\parts.txt"
+              rclone copyto "$env:RUNNER_TEMP\parts.txt" "gdrive:renexa-backup/new/parts.txt"
+              if ($LASTEXITCODE -ne 0) { rclone purge "gdrive:renexa-backup/new" 2>$null; Write-Host "Drive upload FAILED (manifest) - old backup kept"; exit 0 }
+              # استبدال النسخة القديمة بالجديدة بعد اكتمال كل الأجزاء
+              rclone purge "gdrive:renexa-backup/old" --drive-use-trash=false 2>$null
+              rclone moveto "gdrive:renexa-backup/cur" "gdrive:renexa-backup/old" 2>$null
+              rclone moveto "gdrive:renexa-backup/new" "gdrive:renexa-backup/cur"
+              if ($LASTEXITCODE -ne 0) { Write-Host "Could not publish new backup (rename failed)"; exit 0 }
+              rclone purge "gdrive:renexa-backup/old" --drive-use-trash=false 2>$null
               rclone deletefile "gdrive:renexa-backup/backup.zip" --drive-use-trash=false 2>$null
-              rclone moveto "gdrive:renexa-backup/backup_new.zip" "gdrive:renexa-backup/backup.zip"
-              Write-Host "Backup uploaded ($mb MB) to Google Drive"
+              Write-Host "Backup uploaded ($mb MB, $n parts) to Google Drive"
               exit 0
           }
 
@@ -406,7 +494,7 @@ jobs:
         run: |
           Write-Host "`n=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP"
+          Write-Host "Username: Renexa"
           Write-Host "Password: the value of secret RDP_PASSWORD"
           Write-Host "==================`n"
 
@@ -418,15 +506,15 @@ jobs:
                   if (Test-Path "$src\opengl32.dll") {
                       $found = @()
                       $roots = @(
-                          "C:\Users\RDP\AppData\Roaming\.minecraft\runtime",
+                          "C:\Users\Renexa\AppData\Roaming\.minecraft\runtime",
                           "C:\Program Files (x86)\Minecraft Launcher\runtime",
                           "C:\Program Files\Minecraft Launcher\runtime",
-                          "C:\Users\RDP\AppData\Local\Packages\Microsoft.4297127D64EC6_8wekyb3d8bbwe",
+                          "C:\Users\Renexa\AppData\Local\Packages\Microsoft.4297127D64EC6_8wekyb3d8bbwe",
                           "C:\Program Files\Eclipse Adoptium",
                           "C:\Program Files\Blender Foundation",
-                          "C:\Users\RDP\AppData\Roaming\.minecraft",
-                          "C:\Users\RDP\AppData\Roaming\SKlauncher",
-                          "C:\Users\RDP\AppData\Local\Programs\SKlauncher",
+                          "C:\Users\Renexa\AppData\Roaming\.minecraft",
+                          "C:\Users\Renexa\AppData\Roaming\SKlauncher",
+                          "C:\Users\Renexa\AppData\Local\Programs\SKlauncher",
                           "C:\Program Files\SKlauncher",
                           "C:\Program Files (x86)\SKlauncher"
                       )
@@ -446,7 +534,7 @@ jobs:
               }
           } | Out-Null
 
-          $rdpProfile = "C:\Users\RDP"
+          $rdpProfile = "C:\Users\Renexa"
           $startupPath = "$rdpProfile\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
           $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
           $downloadPath = "$startupPath\Downloads.bat"
@@ -459,6 +547,36 @@ jobs:
                       New-Item -ItemType Directory $r -Force | Out-Null
                       $restored = $false
                       if ($env:USE_DRIVE -eq '1') {
+                          $curList = @(rclone lsf "gdrive:renexa-backup/cur" 2>$null)
+                          if ($LASTEXITCODE -eq 0 -and ($curList -match '^backup\.zip\.\d{3}$')) {
+                              $all = Join-Path $r 'backup.zip'
+                              Remove-Item $all -Force -ErrorAction SilentlyContinue
+                              $names = @($curList | Where-Object { $_ -match '^backup\.zip\.\d{3}$' } | Sort-Object)
+                              $okAll = $true
+                              foreach ($nm in $names) {
+                                  $okPart = $false
+                                  for ($t = 1; $t -le 4 -and -not $okPart; $t++) {
+                                      rclone copyto "gdrive:renexa-backup/cur/$nm" "$r\$nm" --retries 2 2>&1 | Out-Null
+                                      if ($LASTEXITCODE -eq 0 -and (Test-Path "$r\$nm")) { $okPart = $true } else { Start-Sleep -Seconds (20 * $t) }
+                                  }
+                                  if (-not $okPart) { $okAll = $false; break }
+                                  $pin = [IO.File]::OpenRead("$r\$nm"); $pout = [IO.File]::Open($all, [IO.FileMode]::Append)
+                                  $pin.CopyTo($pout); $pout.Close(); $pin.Close()
+                                  Remove-Item "$r\$nm" -Force
+                              }
+                              if ($okAll -and (Test-Path $all)) {
+                                  tar -xf $all -C $rdpProfile
+                                  Remove-Item $all -Force -ErrorAction SilentlyContinue
+                                  Write-Host "Data restored from Google Drive ($($names.Count) parts)"
+                                  "ok" | Set-Content "$env:RUNNER_TEMP\restore_ok"
+                              } else {
+                                  Write-Host "Restore FAILED (Drive parts) - backups disabled this session to protect old data"
+                              }
+                              $restored = $true
+                              $global:LASTEXITCODE = 0
+                          }
+                      }
+                      if ($env:USE_DRIVE -eq '1' -and -not $restored) {
                           $list = rclone lsf "gdrive:renexa-backup" 2>$null
                           $rc = $LASTEXITCODE
                           if ($rc -eq 0 -and "$list" -match 'backup.zip') {
@@ -498,12 +616,13 @@ jobs:
 
                       # استعادة إعدادات الجهاز (الوضع الليلي، الخلفية، دبابيس شريط المهام وStart) ثم إعادة تشغيل Explorer
                       try {
-                          $sid = (Get-LocalUser -Name RDP).SID.Value
+                          $sid = (Get-LocalUser -Name Renexa).SID.Value
                           $regs = @(Get-ChildItem "$rdpProfile\userreg_*.reg", "$rdpProfile\taskband.reg" -ErrorAction SilentlyContinue)
                           if ($regs.Count -gt 0 -and (Test-Path "Registry::HKEY_USERS\$sid")) {
                               foreach ($rf in $regs) {
                                   $txt = [IO.File]::ReadAllText($rf.FullName)
                                   $txt = $txt -replace 'HKEY_USERS\\S-1-5-21-[0-9-]+', "HKEY_USERS\$sid"
+                                  $txt = $txt -replace '(?i)Users\\\\RDP\\\\', 'Users\\Renexa\\'
                                   $fixed = "$env:RUNNER_TEMP\fixed_$($rf.Name)"
                                   [IO.File]::WriteAllText($fixed, $txt, [Text.Encoding]::Unicode)
                                   reg import $fixed 2>&1 | Out-Null
