@@ -521,8 +521,13 @@ jobs:
           "$n" | Set-Content "$partDir\$stamp.done"
           gh release upload data "$partDir\$stamp.done" --repo $env:DATA_REPO --clobber 2>&1 | Out-Null
           if ($LASTEXITCODE -ne 0) { Write-Host "GitHub upload FAILED (marker) - old backup kept"; exit 0 }
+          # نحتفظ بآخر مجموعة سابقة كاحتياط، ولا نمس backup.zip القديم أبدا
+          $oldStamps = @($assetNames | ForEach-Object { if ($_ -match '^(b\d{14})\.') { $Matches[1] } } | Sort-Object -Unique | Where-Object { $_ -ne $stamp })
+          $keepStamp = $oldStamps | Select-Object -Last 1
           foreach ($an in $assetNames) {
-              if ($an -notlike "$stamp.*") { gh release delete-asset data $an --repo $env:DATA_REPO -y 2>$null | Out-Null }
+              if ($an -match '^(b\d{14})\.' -and $Matches[1] -ne $stamp -and $Matches[1] -ne $keepStamp) {
+                  gh release delete-asset data $an --repo $env:DATA_REPO -y 2>$null | Out-Null
+              }
           }
           $global:LASTEXITCODE = 0
           Write-Host "Backup uploaded ($mb MB, $n parts) to GitHub release data"
@@ -790,4 +795,4 @@ jobs:
         run: |
           $wf = (($env:GITHUB_WORKFLOW_REF -split '/\.github/workflows/')[1] -split '@')[0]
           Write-Host "Restarting $wf"
-          gh workflow run $wf --ref ${{ github.ref_name }}
+          gh workflow run $wf --ref ${{ github.ref_name }} 
